@@ -1,0 +1,31 @@
+JYOTISH SAATHI – APP SIGNING (UPLOAD) KEY
+==========================================
+Keep this folder PRIVATE and BACKED UP (Google Drive + one more place).
+Never upload it to GitHub, never share it, never email it to anyone.
+Google Play needs this same key for every future update of your app.
+
+Files
+-----
+jyotish-saathi-upload.jks   the key file itself (for Android Studio, if you ever build by hand)
+KEYSTORE_BASE64.txt         the same key as text – paste this into GitHub (see below)
+
+Passwords
+---------
+Keystore password : yK16NLv2pg1CKDvKzBgVKxwz
+Key alias         : upload
+Key password      : yK16NLv2pg1CKDvKzBgVKxwz
+
+Add these 4 secrets in GitHub
+-----------------------------
+Your repository > Settings > Secrets and variables > Actions > New repository secret
+
+  Name: KEYSTORE_BASE64     Value: (open KEYSTORE_BASE64.txt, copy ALL the text)
+  Name: KEYSTORE_PASSWORD   Value: yK16NLv2pg1CKDvKzBgVKxwz
+  Name: KEY_ALIAS           Value: upload
+  Name: KEY_PASSWORD        Value: yK16NLv2pg1CKDvKzBgVKxwz
+
+Safety net
+----------
+When you create the app in Play Console, keep "Play App Signing" switched ON (it is the default).
+Google then keeps the real app key safely, and this file is only your "upload key".
+If this upload key is ever lost or leaked, Google support can reset it for you.
