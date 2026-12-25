@@ -11,7 +11,7 @@
   const S = Object.assign({ lang: null, scale: 1, profiles: [], activeId: null, homeCity: null, notify: false, premium: false, user: null }, store.load() || {});
   const V = { tab: 'home', sub: null, dayOffset: 0, chartMode: 'lagna', editId: null, palmStep: -1, palmAns: [], palmImg: null, pDate: null, matchRes: null, showAllDasha: false, speaking: false, onboard: !S.profiles.length };
   const persist = () => store.save({ lang: S.lang, scale: S.scale, profiles: S.profiles, activeId: S.activeId, homeCity: S.homeCity, notify: S.notify, premium: S.premium, user: S.user, palmUsed: S.palmUsed || 0, palmReadings: S.palmReadings || {}, serverPremium: !!S.serverPremium, palmFreeLeft: S.palmFreeLeft, favM: S.favM || [], compatUse: S.compatUse || null, compatFree: S.compatFree || 0, compatCache: S.compatCache || {}, vastuMap: S.vastuMap || {}, aiChats: S.aiChats || {}, reports: S.reports || {}, voiceRate: S.voiceRate || 'normal', templePlace: S.templePlace || '', items: S.items || [], plan: S.plan || '', family: S.family || [], familyOwner: S.familyOwner || '', waDaily: !!S.waDaily, jaap: S.jaap || null, tdates: S.tdates || [], remind: S.remind || {}, vchk: S.vchk || {}, voiceGender: S.voiceGender || 'f', lastDaily: S.lastDaily || '' });
-  try { if (location.hash === '#premium-demo') S.premium = true; } catch (e) { }
+  try { if (location.hash === '#premium-demo' && CFG.apiBase === 'demo') S.premium = true; } catch (e) { }
 
   let LANG_OVR = null;   // chat can answer in the language the question was typed in
   const L = () => LANG_OVR != null ? LANG_OVR : (S.lang && S.lang !== 'en' ? 1 : 0);   // Hindi text is also used for Marathi and Gujarati content
@@ -660,6 +660,7 @@
   }
   let demoTaps = 0, demoT;
   function demoTap() {
+    if (!(CFG.apiBase === 'demo' || CFG.showPremiumTest)) return;   // test switch: only in the demo preview, never in the real app
     demoTaps++; clearTimeout(demoT); demoT = setTimeout(() => demoTaps = 0, 2500);
     if (demoTaps >= 7) { demoTaps = 0; S.premium = !S.premium; persist(); render(); toast(pick(S.premium ? P_.demoOn : P_.demoOff)); }
   }
@@ -1211,7 +1212,7 @@
     if (LV.step !== 'wa' || !LV.wa) return clearInterval(LV.poll);
     if (CFG.apiBase === 'demo') { if (LV.wa.opened && Date.now() - LV.wa.opened > 3000) { toast('✓ ' + pick(LG.verified)); finishLogin(true, 'demo', '+' + fullPhone()); } return; }
     try {
-      const r = await (await fetch(CFG.apiBase.replace(/\/$/, '') + '/api/login/status', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: LV.wa.code }) })).json();
+      const r = await (await fetch(CFG.apiBase.replace(/\/$/, '') + '/api/login/status', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: LV.wa.code, claim: LV.wa.claim }) })).json();
       if (r.ok && r.verified) { toast('✓ ' + pick(LG.verified)); finishLogin(true, r.token, r.phone, r.name); }
     } catch (e) { }
   }
@@ -2036,7 +2037,7 @@
       case 'aiClear': delete aiStore()[active().id]; persist(); render(); break;
       case 'repMake': makeReport(); break;
       case 'voicePlay': say('m:voice', voiceScript(active()), L() ? 'hi-IN' : 'en-IN'); break;
-      case 'premTest': S.premium = !S.premium; persist(); render(); toast(pick(S.premium ? P_.demoOn : P_.demoOff)); break;
+      case 'premTest': if (!(CFG.apiBase === 'demo' || CFG.showPremiumTest)) break; S.premium = !S.premium; persist(); render(); toast(pick(S.premium ? P_.demoOn : P_.demoOff)); break;
       case 'openMatch': V.tab = 'match'; V.sub = null; V.matchRes = null; go(); break;
       case 'closeMatch': V.sub = null; go(); break;
       case 'runMatch': {

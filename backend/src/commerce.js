@@ -34,6 +34,7 @@ export function catalog(env) {
   };
 }
 const ITEM_KEY = /^[a-z0-9_-]{1,40}$/i;
+function safeEq(a, b) { a = String(a ?? ''); b = String(b ?? ''); let d = a.length ^ b.length; for (let i = 0; i < Math.max(a.length, b.length); i++) d |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0); return d === 0; }
 const istDay = (ms = Date.now()) => new Date(ms + 5.5 * 3600e3).toISOString().slice(0, 10);
 
 /* -------- Durable Object part (mixed into Store) -------- */
@@ -217,14 +218,19 @@ export async function commerceRoutes(path, req, env, ctx, h) {
     else {
       if (!rzpReady) return json(env, { ok: false, error: 'not_configured' });
       const want = await hmacHex(env.RAZORPAY_KEY_SECRET, new TextEncoder().encode(orderId + '|' + payId));
-      if (want !== String(b.signature || '')) return json(env, { ok: false, error: 'bad_signature' }, 400);
+      if (!/^order_[A-Za-z0-9]{6,40}$/.test(orderId) || !/^pay_[A-Za-z0-9]{6,40}$/.test(payId)) return json(env, { ok: false, error: 'bad_request' }, 400);
+      if (!safeEq(want, String(b.signature || ''))) return json(env, { ok: false, error: 'bad_signature' }, 400);
       const r = await fetch('https://api.razorpay.com/v1/orders/' + encodeURIComponent(orderId), { headers: { authorization: rzpAuth() } });
       const o = await r.json().catch(() => ({}));
-      if (!r.ok || o.status !== 'paid' && o.amount_paid !== o.amount) {
-        // payment may still be capturing; the webhook will grant it
-        if (!(o.notes && o.notes.phone)) return json(env, { ok: false, error: 'pay_failed' }, 502);
+      if (!r.ok || !o.notes) return json(env, { ok: false, error: 'pay_failed' }, 502);
+      if (o.notes.phone !== phone) return json(env, { ok: false, error: 'wrong_user' }, 403);
+      if (o.status !== 'paid') {
+        // order not marked paid yet: accept only a payment that belongs to this order and has gone through for the full amount
+        const pr = await fetch('https://api.razorpay.com/v1/payments/' + encodeURIComponent(payId), { headers: { authorization: rzpAuth() } });
+        const pm = await pr.json().catch(() => ({}));
+        if (!pr.ok || pm.order_id !== orderId || !['captured', 'authorized'].includes(pm.status) || Number(pm.amount) < Number(o.amount))
+          return json(env, { ok: false, error: 'pay_pending' }, 409);   // the webhook grants it once Razorpay confirms
       }
-      if ((o.notes || {}).phone !== phone) return json(env, { ok: false, error: 'wrong_user' }, 403);
       product = o.notes.product; k = o.notes.k; amount = o.amount;
     }
     const prod = C[product]; if (!prod) return json(env, { ok: false, error: 'bad_product' }, 400);
@@ -235,10 +241,10 @@ export async function commerceRoutes(path, req, env, ctx, h) {
   if (path === '/api/pay/webhook' && req.method === 'POST') {
     const raw = await req.arrayBuffer();
     if (!has(env.RAZORPAY_WEBHOOK_SECRET)) return new Response('not configured', { status: 501 });
-    if ((req.headers.get('x-razorpay-signature') || '') !== await hmacHex(env.RAZORPAY_WEBHOOK_SECRET, raw)) return new Response('bad signature', { status: 401 });
+    if (!safeEq(req.headers.get('x-razorpay-signature') || '', await hmacHex(env.RAZORPAY_WEBHOOK_SECRET, raw))) return new Response('bad signature', { status: 401 });
     let d = {}; try { d = JSON.parse(new TextDecoder().decode(raw)); } catch (e) { }
     const p = d.payload && d.payload.payment && d.payload.payment.entity;
-    if ((d.event === 'payment.captured' || d.event === 'order.paid') && p && p.notes && p.notes.phone && C[p.notes.product])
+    if ((d.event === 'payment.captured' || d.event === 'order.paid') && p && p.notes && p.notes.phone && C[p.notes.product] && Number(p.amount) >= C[p.notes.product].amount && p.currency === 'INR')
       await store.grant('rzp:' + p.id, p.notes.phone, p.notes.product, p.notes.k, p.amount, 'razorpay', C[p.notes.product]);
     return new Response('OK');
   }
@@ -319,7 +325,8 @@ export async function commerceRoutes(path, req, env, ctx, h) {
   }
   if (path === '/api/admin/stats') {
     const key = new URL(req.url).searchParams.get('key') || (req.headers.get('authorization') || '').replace(/^Bearer /, '');
-    if (!(has(env.ADMIN_KEY) && key === env.ADMIN_KEY)) return new Response('Unauthorised', { status: 401 });
+    if (!(await store.ipAllowed('admin:' + ip, now, 30))) return new Response('Too many tries', { status: 429 });
+    if (!(has(env.ADMIN_KEY) && String(env.ADMIN_KEY).length >= 20 && safeEq(key, env.ADMIN_KEY))) return new Response('Unauthorised', { status: 401 });
     return json(env, await store.stats());
   }
   return null;

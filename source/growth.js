@@ -151,7 +151,9 @@
             rz.on('payment.failed', () => rej(new Error('failed'))); rz.open();
           });
         }
-        r = await api('/api/pay/verify', { token: S.user.token, orderId: pay.razorpay_order_id, paymentId: pay.razorpay_payment_id, signature: pay.razorpay_signature, product, key });
+        const vb = { token: S.user.token, orderId: pay.razorpay_order_id, paymentId: pay.razorpay_payment_id, signature: pay.razorpay_signature, product, key };
+        r = await api('/api/pay/verify', vb);
+        for (let i = 0; i < 4 && r && r.error === 'pay_pending'; i++) { await new Promise(x => setTimeout(x, 4000)); r = await api('/api/pay/verify', vb); }   // bank still confirming
       }
       if (!r || !r.ok) throw new Error((r && r.error) || 'failed');
       applyEnt(r.ent); ev('buy.ok.' + product);

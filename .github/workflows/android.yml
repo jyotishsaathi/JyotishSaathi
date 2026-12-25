@@ -39,7 +39,7 @@ jobs:
         with:
           node-version: '22'
 
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407   # v3
 
       - name: Build app from source (applies source/config.js) and sync Capacitor
         run: |
@@ -79,7 +79,7 @@ jobs:
           path: out/*
 
       - name: Publish test APK as a download (Releases page)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65   # v2
         with:
           tag_name: build-${{ github.run_number }}
           name: Test build ${{ github.run_number }}
@@ -91,7 +91,7 @@ jobs:
 
       - name: Upload to Google Play
         if: ${{ inputs.upload_to_play && inputs.upload_to_play != 'no' }}
-        uses: r0adkll/upload-google-play@v1
+        uses: r0adkll/upload-google-play@e738b9dd8f2476ea806d921b64aacd24f34515a5   # v1
         with:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
           packageName: com.jyotishsaathi.app

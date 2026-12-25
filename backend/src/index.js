@@ -38,6 +38,7 @@ import { StoreCommerce, commerceRoutes, waKeyword, dailyWhatsApp } from './comme
 
 const OTP_TTL_MS = 10 * 60 * 1000, RESEND_SEC = 30, MAX_SENDS_PER_HOUR = 5, MAX_IP_SENDS_PER_HOUR = 30, MAX_ATTEMPTS = 5;
 const LOGIN_TTL_MS = 20 * 60 * 1000;
+const SESSION_DAYS = 180;   // a login stays valid this long, then the user verifies the number again
 const PALM_CACHE_DAYS = 7;
 
 export class Store extends DurableObject {
@@ -61,6 +62,7 @@ export class Store extends DurableObject {
     for (const col of ['premium_until INTEGER DEFAULT 0', 'palm_count INTEGER DEFAULT 0']) {
       try { this.sql.exec(`ALTER TABLE users ADD COLUMN ${col}`); } catch (e) { /* already there */ }
     }
+    try { this.sql.exec("ALTER TABLE pending_logins ADD COLUMN claim TEXT DEFAULT ''"); } catch (e) { /* already there */ }
     this.initCommerce();
   }
   one(q, ...a) { const r = this.sql.exec(q, ...a).toArray(); return r[0] || null; }
@@ -96,7 +98,7 @@ export class Store extends DurableObject {
   }
 
   /* ----- WhatsApp "send us a code" method ----- */
-  startLogin(ip, name, lang, consent, now) {
+  startLogin(ip, name, lang, consent, now, claimHash) {
     if (!this.ipAllowed('login:' + ip, now, 20)) return { ok: false, error: 'rate_limited' };
     this.sql.exec('DELETE FROM pending_logins WHERE created < ?', now - 24 * 3600e3);
     let code;
@@ -104,7 +106,7 @@ export class Store extends DurableObject {
       code = 'JS' + String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, '0');
       if (!this.one('SELECT code FROM pending_logins WHERE code = ?', code)) break;
     }
-    this.sql.exec('INSERT OR REPLACE INTO pending_logins (code, name, lang, consent, created) VALUES (?, ?, ?, ?, ?)', code, name, lang, consent ? 1 : 0, now);
+    this.sql.exec('INSERT OR REPLACE INTO pending_logins (code, name, lang, consent, created, claim) VALUES (?, ?, ?, ?, ?, ?)', code, name, lang, consent ? 1 : 0, now, claimHash || '');
     return { ok: true, code };
   }
   /** Called by the webhook when someone messages us. Returns the login it completed, if any. */
@@ -116,11 +118,15 @@ export class Store extends DurableObject {
     this.sql.exec('UPDATE pending_logins SET phone = ?, token = ? WHERE code = ?', phone, token, code);
     return { name: p.name, lang: p.lang, isNew: u.isNew };
   }
-  loginStatus(code) {
+  loginStatus(code, claimHash, ip, now) {
+    // the status check is rate limited and needs the secret "claim" that only the phone that started this login has,
+    // so nobody can guess codes to collect other people's sessions; the session is handed out once, then removed
+    if (!this.ipAllowed('lstat:' + ip, now, 1500)) return { ok: false, error: 'rate_limited' };
     const p = this.one('SELECT * FROM pending_logins WHERE code = ?', code);
-    if (!p) return { ok: false, error: 'bad_code' };
+    if (!p || !p.claim || !claimHash || !safeEq(p.claim, claimHash)) return { ok: false, error: 'bad_code' };
     if (!p.token) return { ok: true, verified: false };
     const u = this.one('SELECT name FROM users WHERE phone = ?', p.phone) || {};
+    this.sql.exec('DELETE FROM pending_logins WHERE code = ?', code);
     return { ok: true, verified: true, token: p.token, phone: '+' + p.phone, name: u.name || '' };
   }
 
@@ -138,7 +144,13 @@ export class Store extends DurableObject {
     this.sql.exec('INSERT INTO sessions (token, phone, created_at) VALUES (?, ?, ?)', token, phone, new Date().toISOString());
     return token;
   }
-  phoneForToken(token) { const r = token ? this.one('SELECT phone FROM sessions WHERE token = ?', token) : null; return r ? r.phone : null; }
+  phoneForToken(token) {
+    if (!token || token.length > 100) return null;
+    const r = this.one('SELECT phone, created_at FROM sessions WHERE token = ?', token);
+    if (!r) return null;
+    if (Date.now() - Date.parse(r.created_at) > SESSION_DAYS * 86400e3) { this.sql.exec('DELETE FROM sessions WHERE token = ?', token); return null; }
+    return r.phone;
+  }
   me(token, free) {
     const phone = this.phoneForToken(token); if (!phone) return { ok: false, error: 'bad_token' };
     const u = this.one('SELECT * FROM users WHERE phone = ?', phone) || {};
@@ -231,7 +243,16 @@ Object.assign(Store.prototype, StoreCommerce);
 
 /* ---------------- helpers ---------------- */
 const cors = env => ({ 'Access-Control-Allow-Origin': env.ALLOWED_ORIGIN || '*', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS', 'Access-Control-Allow-Headers': 'content-type,authorization' });
-const json = (env, data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json', ...cors(env) } });
+const SEC_HEADERS = { 'x-content-type-options': 'nosniff', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY' };
+const json = (env, data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json', ...SEC_HEADERS, ...cors(env) } });
+/** constant-time string compare, so secrets can't be guessed one character at a time from response timing */
+function safeEq(a, b) {
+  a = String(a ?? ''); b = String(b ?? '');
+  let d = a.length ^ b.length;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) d |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return d === 0;
+}
+const randHex = n => [...crypto.getRandomValues(new Uint8Array(n))].map(b => b.toString(16).padStart(2, '0')).join('');
 const has = v => !!v && v !== 'none';
 const waReady = env => has(env.WA_TOKEN) && has(env.WA_PHONE_ID);
 function normPhone(raw) {
@@ -289,24 +310,29 @@ export default {
         if (!(waReady(env) && has(env.WA_BUSINESS_NUMBER)) && !dev) return json(env, { ok: false, error: 'not_configured' });
         const b = await req.json().catch(() => ({}));
         const lang = b.lang === 'hi' ? 'hi' : 'en', name = String(b.name || '').trim().slice(0, 80);
-        const r = await store.startLogin(ip, name, lang, !!b.consent, now);
+        const claim = randHex(24);   // secret kept only by this phone; needed to collect the login
+        const r = await store.startLogin(ip, name, lang, !!b.consent, now, await sha256('claim|' + claim));
         if (!r.ok) return json(env, r, 429);
         const text = lang === 'hi' ? `नमस्ते! मेरा ज्योतिष साथी लॉगिन कोड: ${r.code}` : `Namaste! My Jyotish Saathi login code: ${r.code}`;
-        return json(env, { ok: true, code: r.code, waNumber: String(env.WA_BUSINESS_NUMBER || '').replace(/\D/g, ''), text });
+        return json(env, { ok: true, code: r.code, claim, waNumber: String(env.WA_BUSINESS_NUMBER || '').replace(/\D/g, ''), text });
       }
       if (path === '/api/login/status' && req.method === 'POST') {
         const b = await req.json().catch(() => ({}));
-        return json(env, await store.loginStatus(String(b.code || '').toUpperCase()));
+        const claim = String(b.claim || '').slice(0, 100);
+        const r = await store.loginStatus(String(b.code || '').toUpperCase().slice(0, 12), claim ? await sha256('claim|' + claim) : '', ip, now);
+        return json(env, r, r.error === 'rate_limited' ? 429 : 200);
       }
       if (path === '/api/whatsapp/webhook' && req.method === 'GET') {
-        const ok = url.searchParams.get('hub.mode') === 'subscribe' && has(env.WA_VERIFY_TOKEN) && url.searchParams.get('hub.verify_token') === env.WA_VERIFY_TOKEN;
+        const ok = url.searchParams.get('hub.mode') === 'subscribe' && has(env.WA_VERIFY_TOKEN) && safeEq(url.searchParams.get('hub.verify_token'), env.WA_VERIFY_TOKEN);
         return ok ? new Response(url.searchParams.get('hub.challenge') || '') : new Response('Forbidden', { status: 403 });
       }
       if (path === '/api/whatsapp/webhook' && req.method === 'POST') {
         const raw = await req.arrayBuffer();
-        if (has(env.WA_APP_SECRET)) {
+        // every message must be signed by Meta; without WA_APP_SECRET the webhook refuses all messages (otherwise anyone could fake a login)
+        if (!has(env.WA_APP_SECRET)) { if (!dev) return new Response('WA_APP_SECRET not set', { status: 503 }); }
+        else {
           const sig = (req.headers.get('x-hub-signature-256') || '').replace('sha256=', '');
-          if (sig !== await hmacHex(env.WA_APP_SECRET, raw)) return new Response('Bad signature', { status: 401 });
+          if (!safeEq(sig, await hmacHex(env.WA_APP_SECRET, raw))) return new Response('Bad signature', { status: 401 });
         }
         let data = {}; try { data = JSON.parse(new TextDecoder().decode(raw)); } catch (e) { }
         for (const entry of data.entry || []) for (const ch of entry.changes || []) for (const m of (ch.value && ch.value.messages) || []) {
@@ -374,6 +400,7 @@ export default {
         if (cached) return json(env, { ok: true, result: cached, cached: true });
         // free users: FREE_COMPAT detailed readings in total (per verified number); Premium: COMPAT_PER_DAY a day, COMPAT_PER_MONTH a month
         const prem = !!(phone && (await store.isPremium(phone)));
+        if (!prem && (await store.quotaLeft('compat:all', 'day', Number(env.COMPAT_GLOBAL_PER_DAY || 300))) <= 0) return json(env, { ok: false, error: 'rate_limited' }, 429);
         const perDay = Number(env.COMPAT_PER_DAY || 5);
         const acc = await store.compatAccess(phone, ip, prem ? perDay : 1, Number(env.COMPAT_PER_IP_DAY || 10));
         if (!acc.ok) return json(env, prem ? acc : { ok: false, error: 'free_used' }, prem ? 429 : 402);
@@ -389,7 +416,7 @@ export default {
         let result = null; try { result = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)); } catch (e) { }
         if (!result || !result.summary) return json(env, { ok: false, error: 'ai_failed' }, 502);
         await store.compatUsed(phone, ip); await store.palmCachePut(h, result);
-        if (prem) await store.quotaUse(cmk, 'month'); else await store.quotaUse(freeK, freeP);
+        if (prem) await store.quotaUse(cmk, 'month'); else { await store.quotaUse(freeK, freeP); await store.quotaUse('compat:all', 'day'); }
         if (out.usage) console.log('compat tokens', JSON.stringify(out.usage));
         return json(env, { ok: true, result, premium: prem, left: prem ? Math.max(0, acc.left - 1) : 0 });
       }
@@ -465,6 +492,7 @@ export default {
         const h = await sha256(b.left.slice(0, 200000) + '|' + b.right.slice(0, 200000) + '|' + lang + '|' + (b.dominant || 'right') + '|' + JSON.stringify(b.kundli || {}).slice(0, 2000));
         const cached = await store.palmCacheGet(h);
         if (cached) return json(env, { ok: true, result: cached, cached: true });   // same photos again: no AI cost
+        if ((await store.quotaLeft('palm:all', 'day', Number(env.PALM_GLOBAL_PER_DAY || 400))) <= 0) return json(env, { ok: false, error: 'rate_limited' }, 429);
         const acc = await store.palmAccess(phone, ip, FREE, Number(env.PALM_PER_USER_DAY || 5), Number(env.PALM_PER_IP_DAY || 8));
         if (!acc.ok) return json(env, acc, acc.error === 'premium_required' ? 402 : 429);
         if (acc.premium && phone && (await store.quotaLeft('palmm:' + phone, 'month', Number(env.PALM_PER_MONTH || 15))) <= 0) return json(env, { ok: false, error: 'rate_limited' }, 429);
@@ -488,7 +516,7 @@ export default {
         let result = null; try { result = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)); } catch (e) { }
         if (!result || !result.valid) { console.log('AI bad JSON', text.slice(0, 300)); return json(env, { ok: false, error: 'ai_failed' }, 502); }
         if (result.valid.left !== false && result.valid.right !== false) {   // only count + cache real readings, not "please retake"
-          await store.palmUsed(phone, ip); await store.palmCachePut(h, result);
+          await store.palmUsed(phone, ip); await store.palmCachePut(h, result); await store.quotaUse('palm:all', 'day');
           if (acc.premium && phone) await store.quotaUse('palmm:' + phone, 'month');
           if (useBest && phone) await store.bestModelUsed(phone);
         }
@@ -504,16 +532,18 @@ export default {
 
       /* ---- admin ---- */
       const adminKey = url.searchParams.get('key') || (req.headers.get('authorization') || '').replace(/^Bearer /, '');
-      const isAdmin = has(env.ADMIN_KEY) && adminKey === env.ADMIN_KEY;
+      const goodKey = k => has(env.ADMIN_KEY) && String(env.ADMIN_KEY).length >= 20 && safeEq(k, env.ADMIN_KEY);   // short keys are refused
+      if (path.startsWith('/api/admin/') && !(await store.ipAllowed('admin:' + ip, now, 30))) return new Response('Too many tries', { status: 429 });
+      const isAdmin = goodKey(adminKey);
       if (path === '/api/admin/premium' && req.method === 'POST') {
         const b = await req.json().catch(() => ({}));
-        if (!(has(env.ADMIN_KEY) && (b.key === env.ADMIN_KEY || isAdmin))) return new Response('Unauthorised', { status: 401 });
+        if (!(goodKey(b.key) || isAdmin)) return new Response('Unauthorised', { status: 401 });
         const phone = normPhone(b.phone); if (!phone) return json(env, { ok: false, error: 'bad_phone' }, 400);
         return json(env, await store.grantPremium(phone, Math.min(3660, Math.max(1, Number(b.days) || 30))));
       }
       if (path === '/api/admin/delete-user' && req.method === 'POST') {
         const b = await req.json().catch(() => ({}));
-        if (!(has(env.ADMIN_KEY) && (b.key === env.ADMIN_KEY || isAdmin))) return new Response('Unauthorised', { status: 401 });
+        if (!(goodKey(b.key) || isAdmin)) return new Response('Unauthorised', { status: 401 });
         const phone = normPhone(b.phone); if (!phone) return json(env, { ok: false, error: 'bad_phone' }, 400);
         return json(env, await store.deleteUser(phone));
       }
