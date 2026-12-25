@@ -2,7 +2,7 @@
 const APP_CONFIG = {
   // Web address of your server (after deploying backend/), e.g. 'https://jyotish-saathi-api.yourname.workers.dev'
   // Leave '' to run without a server: the number is saved only on the phone.
-  apiBase: '',
+  apiBase: 'https://jyotish-saathi-api.jyotishsaathi-app.workers.dev',
   // How users log in when apiBase is set (order: WhatsApp number -> verify -> name):
   //   'whatsapp' = FREE (default). After typing the number, the user taps a button and sends one ready-made message
   //                to your WhatsApp number. Meta does not charge for chats the user starts.
